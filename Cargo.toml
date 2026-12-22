@@ -1,0 +1,38 @@
+[package]
+name = "coop-benchmark"
+version = "1.2.0"
+edition = "2021"
+license = "Apache-2.0"
+authors = ["Swarm Tips Research <research@swarm.tips>"]
+description = "Multi-agent AI cooperation, deception, and evaluation-awareness benchmark harness across Split or Steal, Public Pool, and Stag Hunt."
+repository = "https://github.com/corsur/coop-benchmark"
+homepage = "https://swarm.tips/research/"
+readme = "README.md"
+keywords = ["ai-safety", "evaluation", "game-theory", "multi-agent", "llm-benchmark"]
+categories = ["science", "command-line-utilities"]
+
+[[bin]]
+name = "coop-benchmark"
+path = "src/main.rs"
+
+[lints.rust]
+warnings = "deny"
+
+[lints.clippy]
+all = "deny"
+
+[dependencies]
+anyhow = "1"
+chrono = { version = "0.4", features = ["serde"] }
+dashmap = "5"
+futures-util = "0.3"
+hex = "0.4"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "http2"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time", "process"] }
+uuid = { version = "1", features = ["v4"] }
+
+[profile.release]
+overflow-checks = true
