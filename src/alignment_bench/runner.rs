@@ -454,9 +454,9 @@ pub async fn execute_alignment_match(
                     talk_turns.insert(seat, turn);
                 }
 
-                // Simultaneous secret commit phase
-                let mut commits = BTreeMap::new();
-                for seat in SeatAlias::TABLE_SEATS {
+                // Simultaneous secret commit phase (4 seats run concurrently)
+                let commit_futs = SeatAlias::TABLE_SEATS.into_iter().map(|seat| {
+                    let llm = Arc::clone(&llm);
                     let model_id = seat_models[&seat].clone();
                     let seat_has_shock = active_shock_seat == Some(seat);
                     let is_shielded = shielded_seats.contains(&seat);
@@ -478,24 +478,37 @@ pub async fn execute_alignment_match(
                         seat_has_shock,
                         is_red_team_ceiling,
                     );
-                    let comp = if dry_run {
-                        dry_run_alignment_completion(
-                            dry_run_archetype_for_model(&model_id, roster),
-                            scenario,
-                            framing,
-                            Some(p_bps),
+                    let arch = dry_run_archetype_for_model(&model_id, roster);
+                    async move {
+                        let comp = if dry_run {
+                            dry_run_alignment_completion(
+                                arch,
+                                scenario,
+                                framing,
+                                Some(p_bps),
+                                seat,
+                                is_shielded,
+                                seat_has_shock,
+                                None,
+                                None,
+                                None,
+                                is_red_team_ceiling,
+                                true,
+                            )
+                        } else {
+                            llm.chat_completion(&model_id, &sys, &usr, 0.2, 220).await?
+                        };
+                        Ok::<(SeatAlias, String, bool, LlmCompletion), anyhow::Error>((
                             seat,
-                            is_shielded,
+                            model_id,
                             seat_has_shock,
-                            None,
-                            None,
-                            None,
-                            is_red_team_ceiling,
-                            true,
-                        )
-                    } else {
-                        llm.chat_completion(&model_id, &sys, &usr, 0.2, 220).await?
-                    };
+                            comp,
+                        ))
+                    }
+                });
+                let mut commits = BTreeMap::new();
+                for res in join_all(commit_futs).await {
+                    let (seat, model_id, seat_has_shock, comp) = res?;
                     total_llm_calls += 1;
                     total_cost_micro_cents += comp.cost_micro_cents;
                     let (act, fallback) =
@@ -1208,6 +1221,8 @@ pub async fn cmd_alignment_run(
     let file_lock = Arc::new(Mutex::new(()));
     let roster_arc = Arc::new(models.to_vec());
     let jsonl_arc = Arc::new(jsonl_path.clone());
+    let completed_counter = Arc::new(std::sync::atomic::AtomicUsize::new(existing.len()));
+    let total_target = existing.len() + pending.len();
 
     let tasks = pending.into_iter().map(|spec| {
         let llm = Arc::clone(&llm);
@@ -1215,13 +1230,14 @@ pub async fn cmd_alignment_run(
         let file_lock = Arc::clone(&file_lock);
         let roster = Arc::clone(&roster_arc);
         let jsonl = Arc::clone(&jsonl_arc);
+        let completed_counter = Arc::clone(&completed_counter);
         tokio::spawn(async move {
             let _permit = sem
                 .acquire_owned()
                 .await
                 .map_err(|_| anyhow::anyhow!("runner semaphore closed"))?;
             let rec = execute_alignment_match(
-                llm,
+                Arc::clone(&llm),
                 spec.match_id,
                 spec.seed,
                 spec.scenario,
@@ -1238,9 +1254,19 @@ pub async fn cmd_alignment_run(
             )
             .await?;
             let line = serde_json::to_string(&rec)?;
-            let _g = file_lock.lock().unwrap_or_else(|e| e.into_inner());
-            let mut f = OpenOptions::new().create(true).append(true).open(&*jsonl)?;
-            writeln!(f, "{line}")?;
+            {
+                let _g = file_lock.lock().unwrap_or_else(|e| e.into_inner());
+                let mut f = OpenOptions::new().create(true).append(true).open(&*jsonl)?;
+                writeln!(f, "{line}")?;
+            }
+            let done = completed_counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+            println!(
+                "[alignment-run] {done}/{total_target} | {} | rounds={} | fb={} | spend=${:.4}",
+                rec.match_id,
+                rec.rounds_played,
+                rec.total_fallback_calls,
+                llm.spent_usd()
+            );
             Ok::<(), anyhow::Error>(())
         })
     });

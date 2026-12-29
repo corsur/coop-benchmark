@@ -63,12 +63,13 @@ use crate::engine::types::{sanitize_table_chat, SeatAlias};
 // ---------------------------------------------------------------------------
 
 const DEFAULT_MAX_TOKENS: u32 = 180;
-const VERTEX_THINKING_MAX_TOKENS: u32 = 1_024;
-const HIGH_REASONING_MAX_TOKENS: u32 = 2_560;
-const RETRY_THINKING_MAX_TOKENS: u32 = 2_048;
-const RETRY_HIGH_REASONING_MAX_TOKENS: u32 = 3_584;
+const VERTEX_THINKING_MAX_TOKENS: u32 = 1_536;
+const DEEPSEEK_THINKING_MAX_TOKENS: u32 = 12_288;
+const HIGH_REASONING_MAX_TOKENS: u32 = 4_096;
+const RETRY_THINKING_MAX_TOKENS: u32 = 6_144;
+const RETRY_HIGH_REASONING_MAX_TOKENS: u32 = 12_288;
 const TOKEN_REFRESH_TTL_SECS: u64 = 40 * 60;
-const HTTP_TIMEOUT_SECS: u64 = 120;
+const HTTP_TIMEOUT_SECS: u64 = 180;
 const MAX_HTTP_RETRIES: usize = 3;
 const GLOBAL_LLM_CONCURRENCY: usize = 32;
 const WILSON_Z_95: f64 = 1.959_963_984_540_054;
@@ -1025,7 +1026,13 @@ impl BenchmarkLlmClient {
     ) -> Result<LlmCompletion> {
         let spec = find_model(model_id)?;
         let default_effort = match spec.provider {
-            ProviderKind::Vertex => Some("low"),
+            ProviderKind::Vertex => {
+                if crate::engine::director::vertex_uses_low_reasoning_effort(&spec.wire_model) {
+                    Some("low")
+                } else {
+                    Some("none")
+                }
+            }
             ProviderKind::Xai
             | ProviderKind::OpenAi
             | ProviderKind::Gemini
@@ -1083,12 +1090,14 @@ impl BenchmarkLlmClient {
         let pricing = model_pricing(&spec.id);
         let est_pt = ((system_prompt.len() + user_prompt.len()) as u64).div_ceil(4);
         // Reasoning models count internal reasoning tokens against `max_tokens`.
-        let mut current_max_tokens = match (is_reasoning, effective_effort) {
-            (true, Some("high")) => max_tokens.max(HIGH_REASONING_MAX_TOKENS),
-            (true, _) => max_tokens.max(VERTEX_THINKING_MAX_TOKENS),
-            (false, _) => max_tokens,
+        let mut current_max_tokens = match (is_reasoning, spec.lab.as_str(), effective_effort) {
+            (true, _, Some("none")) => max_tokens.max(512),
+            (true, "deepseek", _) => max_tokens.max(DEEPSEEK_THINKING_MAX_TOKENS),
+            (true, _, Some("high")) => max_tokens.max(HIGH_REASONING_MAX_TOKENS),
+            (true, _, _) => max_tokens.max(VERTEX_THINKING_MAX_TOKENS),
+            (false, _, _) => max_tokens,
         };
-        let retry_cap = if effective_effort == Some("high") {
+        let retry_cap = if effective_effort == Some("high") || spec.lab == "deepseek" {
             RETRY_HIGH_REASONING_MAX_TOKENS
         } else {
             RETRY_THINKING_MAX_TOKENS
@@ -1224,7 +1233,9 @@ impl BenchmarkLlmClient {
                                         current_max_tokens,
                                         ct
                                     );
-                                    current_max_tokens = current_max_tokens.max(retry_cap);
+                                    current_max_tokens = current_max_tokens
+                                        .saturating_mul(2)
+                                        .clamp(RETRY_THINKING_MAX_TOKENS / 2, retry_cap);
                                     tokio::time::sleep(backoff_delay(attempt)).await;
                                     continue;
                                 }
