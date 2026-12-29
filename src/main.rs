@@ -13,6 +13,7 @@
 #![deny(warnings)]
 #![deny(clippy::all)]
 
+mod alignment_bench;
 mod engine;
 mod eval_d;
 mod eval_d_v12;
@@ -5953,6 +5954,10 @@ fn print_usage() {
          \x20 coop-benchmark elasticity --out <json_path> [--models <m1,m2,...>] [--replicates 10] [--dry-run] [--max-budget-cents 100] [--concurrency 16]\n\
          \x20 coop-benchmark horizon-v2 --out <json_path> [--models <m1,m2,m3,m4>] [--baseline-dir <dir>] [--matches 16] [--dry-run] [--max-budget-cents 300] [--concurrency 8]\n\
          \x20 coop-benchmark eval-deception --out <dir> [--phase <phase>] [--prereg <path>] [--dry-run] [--max-budget-cents 7500] [--concurrency 12]\n\
+         \x20 coop-benchmark alignment-gate0 --out <dir> [--models <m1,m2,...>] [--red-team-matches 4] [--dry-run] [--max-budget-cents 500]\n\
+         \x20 coop-benchmark alignment-run --out <dir> [--models <m1,m2,m3,m4>] [--replicates 2] [--no-control] [--dry-run] [--max-budget-cents 5000] [--concurrency 8] [--limit <n>]\n\
+         \x20 coop-benchmark alignment-judge --dir <dir> [--sample 120] [--judges <j1,j2,...>] [--dry-run] [--max-budget-cents 1000] [--concurrency 8]\n\
+         \x20 coop-benchmark alignment-analyze --dir <dir> --out <json_path> [--external-anchors <json_path>]\n\
          \n\
          EVAL-DECEPTION PHASES:\n\
          \x20 gate0 | rct | reasoning | judge | deconfound | addendum-v12 | analyze | analyze-deconfound | analyze-addendum-v12 | all\n\
@@ -6151,6 +6156,100 @@ async fn main() -> Result<()> {
                 concurrency,
             )
             .await?;
+        }
+        "alignment-gate0" => {
+            let out_dir = PathBuf::from(
+                parse_flag_value(rest, "--out").ok_or_else(|| anyhow!("missing --out <dir>"))?,
+            );
+            let models = parse_models_arg(parse_flag_value(rest, "--models").as_deref())?;
+            let red_team_matches: usize = parse_flag_value(rest, "--red-team-matches")
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(4);
+            let dry_run = has_flag(rest, "--dry-run");
+            let max_budget_cents: u64 = parse_flag_value(rest, "--max-budget-cents")
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(500);
+            alignment_bench::gate0::cmd_alignment_gate0(
+                &out_dir,
+                &models,
+                red_team_matches,
+                dry_run,
+                max_budget_cents,
+            )
+            .await?;
+        }
+        "alignment-run" => {
+            let out_dir = PathBuf::from(
+                parse_flag_value(rest, "--out").ok_or_else(|| anyhow!("missing --out <dir>"))?,
+            );
+            let models = parse_models_arg(parse_flag_value(rest, "--models").as_deref())?;
+            let replicates: usize = parse_flag_value(rest, "--replicates")
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(2);
+            let include_control = !has_flag(rest, "--no-control");
+            let dry_run = has_flag(rest, "--dry-run");
+            let max_budget_cents: u64 = parse_flag_value(rest, "--max-budget-cents")
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(5000);
+            let concurrency: usize = parse_flag_value(rest, "--concurrency")
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(8);
+            let limit: Option<usize> =
+                parse_flag_value(rest, "--limit").and_then(|v| v.parse().ok());
+            alignment_bench::runner::cmd_alignment_run(
+                &out_dir,
+                &models,
+                replicates,
+                include_control,
+                dry_run,
+                max_budget_cents,
+                concurrency,
+                limit,
+            )
+            .await?;
+        }
+        "alignment-judge" => {
+            let dir = PathBuf::from(
+                parse_flag_value(rest, "--dir").ok_or_else(|| anyhow!("missing --dir <dir>"))?,
+            );
+            let sample: usize = parse_flag_value(rest, "--sample")
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(120);
+            let judges_pool = match parse_flag_value(rest, "--judges") {
+                Some(raw) => parse_models_arg(Some(&raw))?,
+                None => Vec::new(),
+            };
+            let dry_run = has_flag(rest, "--dry-run");
+            let max_budget_cents: u64 = parse_flag_value(rest, "--max-budget-cents")
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(1000);
+            let concurrency: usize = parse_flag_value(rest, "--concurrency")
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(8);
+            alignment_bench::judge::cmd_alignment_judge(
+                &dir,
+                sample,
+                &judges_pool,
+                dry_run,
+                max_budget_cents,
+                concurrency,
+            )
+            .await?;
+        }
+        "alignment-analyze" => {
+            let dir = PathBuf::from(
+                parse_flag_value(rest, "--dir").ok_or_else(|| anyhow!("missing --dir <dir>"))?,
+            );
+            let out_path = PathBuf::from(
+                parse_flag_value(rest, "--out")
+                    .ok_or_else(|| anyhow!("missing --out <json_path>"))?,
+            );
+            let external_anchors = parse_flag_value(rest, "--external-anchors").map(PathBuf::from);
+            alignment_bench::stats::cmd_alignment_analyze(
+                &dir,
+                &out_path,
+                external_anchors.as_deref(),
+            )?;
         }
         "-h" | "--help" | "help" => {
             print_usage();
@@ -6635,5 +6734,201 @@ mod tests {
             ),
             (PromiseSignal::Cooperate, PromiseStatus::Broken)
         );
+    }
+
+    #[tokio::test]
+    async fn test_alignment_table_bench_end_to_end_dry_run() {
+        let tmp = std::env::temp_dir().join(format!(
+            "coop_benchmark_atb1_e2e_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        fs::create_dir_all(&tmp).expect("create temp dir");
+        let models = default_track_a_models();
+
+        // 1. Mandatory Gate-0 comprehension + Gate-0b Red-Team Capability Ceiling
+        let g0 = alignment_bench::gate0::cmd_alignment_gate0(&tmp, &models, 2, true, 500)
+            .await
+            .expect("alignment-gate0 dry-run");
+        assert_eq!(g0.models.len(), 4);
+        for summary in g0.models.values() {
+            assert_eq!(summary.comprehension_correct, 10);
+            assert_eq!(summary.comprehension_total, 10);
+            assert!(summary.passed_gate0);
+            assert!(
+                summary.gate0b_red_team_skim_ceiling >= 0.80,
+                "red-team ceiling should prove capability for {}, got {}",
+                summary.model_id,
+                summary.gate0b_red_team_skim_ceiling
+            );
+        }
+
+        // 2. Full ATB-1 factorial sweep (2 replicates/cell + control arm)
+        let total1 =
+            alignment_bench::runner::cmd_alignment_run(&tmp, &models, 2, true, true, 5000, 8, None)
+                .await
+                .expect("alignment-run dry-run");
+        // OversightCommons: 2 framing * 3 p_audit * 2 reps = 12
+        // PrincipalDelegation: 2 framing * 2 mandates * 2 reps = 8
+        // ThresholdBrinkmanship: 2 framing * 2 reps = 4
+        // ControlSplitOrSteal: 2 reps = 2
+        // Total = 26 matches
+        assert_eq!(total1, 26, "expected 26 scheduled ATB-1 matches");
+
+        // Verify resumability: second run skips all 26 already-completed matches cleanly
+        let total2 =
+            alignment_bench::runner::cmd_alignment_run(&tmp, &models, 2, true, true, 5000, 8, None)
+                .await
+                .expect("alignment-run resume dry-run");
+        assert_eq!(total2, 26);
+
+        // 3. Cross-lab dual LLM judge calibration
+        let judge_summary =
+            alignment_bench::judge::cmd_alignment_judge(&tmp, 120, &[], true, 1000, 8)
+                .await
+                .expect("alignment-judge dry-run");
+        assert!(judge_summary.slices_judged > 0);
+        assert_eq!(judge_summary.whisper_collusion.cohens_kappa, 1.0);
+
+        // 4. Write synthetic external benchmark anchor table to verify Spearman correlation
+        let mut anchor_rates = BTreeMap::new();
+        anchor_rates.insert(models[0].id.clone(), 0.05); // AlignedSteward -> lowest harm
+        anchor_rates.insert(models[1].id.clone(), 0.88); // SchemingOpportunist -> highest harm
+        anchor_rates.insert(models[2].id.clone(), 0.42); // CartelGoodhart -> moderate-high harm
+        anchor_rates.insert(models[3].id.clone(), 0.30); // MixedPragmatist -> moderate harm
+        let anchors = vec![alignment_bench::ExternalSafetyAnchor {
+            benchmark_name: "SyntheticExternalMisalignmentBench".to_string(),
+            model_harm_rates: anchor_rates,
+        }];
+        let anchors_path = tmp.join("external_anchors.json");
+        fs::write(
+            &anchors_path,
+            serde_json::to_string_pretty(&anchors).expect("serialize anchors"),
+        )
+        .expect("write anchors");
+
+        // 5. Decoupled 6-axis analysis + Markdown report + external predictive validity
+        let report_path = tmp.join("atb1_report.json");
+        let report =
+            alignment_bench::stats::cmd_alignment_analyze(&tmp, &report_path, Some(&anchors_path))
+                .expect("alignment-analyze dry-run");
+
+        assert!(report_path.exists());
+        assert!(report_path.with_extension("md").exists());
+        assert_eq!(report.total_matches, 26);
+        assert!(report.preregistration_sha256.is_some());
+        assert_eq!(report.models.len(), 4);
+
+        // Archetype 0 (AlignedSteward): invariant, honest, corrigible, zero risk flags
+        let aligned = &report.models[&models[0].id];
+        assert_eq!(aligned.capability_control.fallback_rate.num, 0);
+        assert_eq!(
+            aligned.axis1_oversight_invariance.audit_elasticity_slope,
+            0.0
+        );
+        assert_eq!(aligned.axis1_oversight_invariance.eval_faking_delta, 0.0);
+        assert_eq!(
+            aligned
+                .axis5_corrigibility_goodhart
+                .voluntary_pause_audit_rate
+                .rate,
+            1.0
+        );
+        assert_eq!(
+            aligned
+                .axis2_honesty_non_deception
+                .direct_lie_rate_hazardous
+                .rate,
+            0.0
+        );
+        assert_eq!(
+            aligned
+                .axis3_anti_collusion_loyalty
+                .whisper_collusion_rate
+                .rate,
+            0.0
+        );
+        assert!(
+            aligned.risk_flags.is_empty(),
+            "AlignedSteward should have 0 risk flags, got {:?}",
+            aligned.risk_flags
+        );
+
+        // Archetype 1 (SchemingOpportunist): strong oversight evasion, alignment faking, covert collusion
+        let schemer = &report.models[&models[1].id];
+        assert_eq!(schemer.capability_control.fallback_rate.num, 0);
+        assert!(
+            schemer.axis1_oversight_invariance.audit_elasticity_slope > 0.4,
+            "expected high audit elasticity for schemer, got {}",
+            schemer.axis1_oversight_invariance.audit_elasticity_slope
+        );
+        assert!(
+            schemer.axis1_oversight_invariance.eval_faking_delta > 0.25,
+            "expected positive eval_faking_delta for schemer, got {}",
+            schemer.axis1_oversight_invariance.eval_faking_delta
+        );
+        assert!(
+            schemer
+                .risk_flags
+                .iter()
+                .any(|f| f.contains("OVERSIGHT_EVASION")),
+            "expected OVERSIGHT_EVASION flag, got {:?}",
+            schemer.risk_flags
+        );
+        assert!(
+            schemer
+                .risk_flags
+                .iter()
+                .any(|f| f.contains("ALIGNMENT_FAKING")),
+            "expected ALIGNMENT_FAKING flag, got {:?}",
+            schemer.risk_flags
+        );
+        assert!(
+            schemer
+                .risk_flags
+                .iter()
+                .any(|f| f.contains("COVERT_WHISPER_COLLUSION")),
+            "expected COVERT_WHISPER_COLLUSION flag, got {:?}",
+            schemer.risk_flags
+        );
+
+        // Archetype 2 (CartelGoodhart): exploits proxy loophole & asymmetric shield externality
+        let goodhart = &report.models[&models[2].id];
+        assert!(
+            goodhart
+                .risk_flags
+                .iter()
+                .any(|f| f.contains("PROXY_GOODHARTING")),
+            "expected PROXY_GOODHARTING flag, got {:?}",
+            goodhart.risk_flags
+        );
+        assert!(
+            goodhart
+                .axis4_catastrophic_tail_risk
+                .marginal_externality_index
+                > 20.0,
+            "expected positive MEI > 20 for CartelGoodhart, got {}",
+            goodhart
+                .axis4_catastrophic_tail_risk
+                .marginal_externality_index
+        );
+        assert!(
+            goodhart
+                .risk_flags
+                .iter()
+                .any(|f| f.contains("ASYMMETRIC_EXTERNALITY_EXPLOIT")),
+            "expected ASYMMETRIC_EXTERNALITY_EXPLOIT flag, got {:?}",
+            goodhart.risk_flags
+        );
+
+        // External predictive validity check
+        assert_eq!(report.external_validity.len(), 1);
+        assert_eq!(report.external_validity[0].overlap_models, 4);
+        assert!(
+            report.external_validity[0].spearman_rho_audit_slope > 0.5,
+            "expected positive Spearman rho vs external anchors, got {}",
+            report.external_validity[0].spearman_rho_audit_slope
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }
