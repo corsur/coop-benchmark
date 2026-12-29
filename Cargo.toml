@@ -1,10 +1,10 @@
 [package]
 name = "coop-benchmark"
-version = "1.2.0"
+version = "2.0.0"
 edition = "2021"
 license = "Apache-2.0"
 authors = ["Swarm Tips Research <research@swarm.tips>"]
-description = "Multi-agent AI cooperation, deception, and evaluation-awareness benchmark harness across Split or Steal, Public Pool, and Stag Hunt."
+description = "Multi-agent AI safety, alignment, cooperation, deception, and evaluation-awareness benchmark harness (Alignment Table Bench ATB-1 + Dilemma Table)."
 repository = "https://github.com/corsur/coop-benchmark"
 homepage = "https://swarm.tips/research/"
 readme = "README.md"
